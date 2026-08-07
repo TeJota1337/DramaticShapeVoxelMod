@@ -478,6 +478,13 @@ local SETTINGS = {
     .. "original slot, instead of standing it on the map facing the foe. "
     .. "The foe is still out there on its own tile.",
     when = function() return stagedBattles() and not VR.enabled() end,
+    full = true },
+  { OverworldBattle.uiSetting,
+    "Battle UI for staged fights. GLASS keeps the soft translucent backing; "
+    .. "CLEAR leaves the world fully open behind the normal black UI; WHITE "
+    .. "uses that same open layout but turns dark UI ink white while keeping "
+    .. "the HP bar's normal green/red colours.",
+    when = function() return stagedBattles() and not VR.enabled() end,
     full = true },
   { DayNight.setting,
     "What time it is outdoors: pin the sky to DAY, NIGHT, DUSK or DAWN, "

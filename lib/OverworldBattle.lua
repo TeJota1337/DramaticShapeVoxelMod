@@ -180,9 +180,42 @@ OverworldBattle.BACK_KEY = "battleBack"
 OverworldBattle.BACK_LABEL = "BACK SPRITES"
 
 OverworldBattle.backSetting = ModSetting.new(OverworldBattle.BACK_KEY,
+
                                              OverworldBattle.BACK_LABEL,
+
                                              { false, true }, { "OFF", "ON" })
 
+
+
+-- Battle UI presentation. GLASS is first deliberately: it preserves the
+
+-- mod's existing desktop/Android look for saves that predate this row.
+
+OverworldBattle.UI_KEY = "battleUi"
+
+OverworldBattle.UI_LABEL = "BTL-UI"
+
+
+
+OverworldBattle.uiSetting = ModSetting.new(OverworldBattle.UI_KEY,
+
+                                           OverworldBattle.UI_LABEL,
+
+                                           { "glass", "clear", "white" },
+
+                                           { "GLASS", "CLEAR", "WHITE" })
+
+
+
+function OverworldBattle.uiStyle()
+
+  local style = OverworldBattle.uiSetting:get()
+
+  if style == "clear" or style == "white" then return style end
+
+  return "glass"
+
+end
 -- Gated on 3D-BTL rather than read alone: with staged battles off there is no
 -- staged shot for a back pic to be pinned in FRONT of, and the engine's own
 -- battle screen already draws exactly this. And held OFF under VR: the
@@ -698,15 +731,11 @@ function OverworldBattle.update(dt)
     -- reason the scene is: it binds a canvas of its own. After the frost, so
     -- the glass is frosted from the world alone and never from the glyphs
     -- about to sit on it.
-    local ios = isIOS()
-    local okHud, up = false, false
-    if not ios then
-      okHud, up = pcall(OverworldBattle.snapHUDs, session.battle, shot)
-    end
+    local okHud, up = pcall(OverworldBattle.snapHUDs, session.battle, shot)
     session.snapped = (okHud and up) and true or false
     -- once per battle, not once per frame: a driver that cannot do this cannot
     -- do it sixty times a second either, and the fallback is silent and fine
-    if not ios and not okHud and not session.hudWarned then
+    if not okHud and not session.hudWarned then
       session.hudWarned = true
       V.mod.log:warn("overworld battle HUD snap failed: %s -- the HUDs draw "
                      .. "in the battle frame this battle", tostring(up))
@@ -822,10 +851,20 @@ function OverworldBattle.stage()
   return session.arena, BattleScene.groundY(host, session.arena)
 end
 
+local whiteInkShader = nil
+
+local whiteTextLayer = nil
+
+
+
 function OverworldBattle.invalidate()
   BattleDOF.invalidate()
   BattleHud.invalidate()
   BattlePics.invalidate()
+
+  whiteInkShader = nil
+
+  whiteTextLayer = nil
   -- the STADIUM models hold meshes and textures of this graphics context
   -- like everything else here does
   pcall(function() V.require("Stadium").invalidate() end)
@@ -912,6 +951,172 @@ local function withoutBoxFill(battle, fn)
   local ok, err = pcall(fn, battle)
   g.rectangle = rectangle
   if not ok then error(err, 0) end
+end
+
+-- ------- selectable battle UI
+
+--
+
+-- CLEAR keeps the engine's black ink over the world with no backing.
+
+-- WHITE keeps that same open layout but remaps only dark neutral UI pixels
+
+-- to white; chromatic pixels (notably the green/red HP bar) pass through.
+
+-- GLASS preserves the mod's original frosted backing. iOS cannot safely
+
+-- blit the frost Canvas into the world Canvas, so its GLASS mode uses a soft
+
+-- translucent fill that travels with the HUD texture instead.
+
+local WHITE_INK_SHADER = [[
+
+  vec4 effect(vec4 color, Image tex, vec2 tc, vec2 sc) {
+
+    vec4 px = Texel(tex, tc) * color;
+
+    float hi = max(px.r, max(px.g, px.b));
+
+    float lo = min(px.r, min(px.g, px.b));
+
+    if (px.a > 0.001 && hi < 0.55 && (hi - lo) < 0.10) {
+
+      px.rgb = vec3(1.0);
+
+    }
+
+    return px;
+
+  }
+
+]]
+
+
+
+local function getWhiteInkShader()
+
+  if whiteInkShader == false then return nil end
+
+  if whiteInkShader == nil then
+
+    local ok, shader = pcall(love.graphics.newShader, WHITE_INK_SHADER)
+
+    whiteInkShader = (ok and shader) or false
+
+  end
+
+  return whiteInkShader or nil
+
+end
+
+
+
+local function softPanel(rect)
+
+  if not rect then return end
+
+  local g = love.graphics
+
+  g.setColor(1, 1, 1, 0.78)  -- classic white panel, lightly transparent
+
+  g.rectangle("fill", rect[1], rect[2], rect[3], rect[4])
+
+  g.setColor(1, 1, 1, 1)
+
+end
+
+
+
+local function drawWhiteTextArea(battle, fn)
+
+  local shader = getWhiteInkShader()
+
+  if not shader or not (love.graphics and love.graphics.newCanvas) then
+
+    return withoutBoxFill(battle, fn)
+
+  end
+
+
+
+  if not whiteTextLayer then
+
+    local ok, canvas = pcall(love.graphics.newCanvas,
+
+                             BattleScene.GB_W, BattleScene.GB_H)
+
+    if not (ok and canvas) then return withoutBoxFill(battle, fn) end
+
+    pcall(canvas.setFilter, canvas, "nearest", "nearest")
+
+    whiteTextLayer = canvas
+
+  end
+
+
+
+  local g = love.graphics
+
+  local prevCanvas = g.getCanvas()
+
+  local ok, err = pcall(function()
+
+    -- Render the box/menu into its own transparent GB-sized layer.
+
+    g.push("all")
+
+    g.origin()
+
+    g.setCanvas(whiteTextLayer)
+
+    g.clear(0, 0, 0, 0)
+
+    g.setBlendMode("alpha")
+
+    g.setShader()
+
+    g.setColor(1, 1, 1, 1)
+
+    withoutBoxFill(battle, fn)
+
+    if prevCanvas then g.setCanvas(prevCanvas) else g.setCanvas() end
+
+    g.pop()
+
+
+
+    -- Back in the caller's original transform/state, recolor only the ink.
+
+    g.push("all")
+
+    g.setShader(shader)
+
+    g.setColor(1, 1, 1, 1)
+
+    g.draw(whiteTextLayer, 0, 0)
+
+    g.pop()
+
+  end)
+
+
+
+  if not ok then
+
+    pcall(g.pop, g)
+
+    if prevCanvas then pcall(g.setCanvas, g, prevCanvas)
+
+    else pcall(g.setCanvas, g) end
+
+    pcall(g.setShader, g)
+
+    g.setColor(1, 1, 1, 1)
+
+    error(err, 0)
+
+  end
+
 end
 
 -- ------- the hour's light, on a pic that is not geometry
@@ -1276,12 +1481,24 @@ function OverworldBattle.install()
   -- and stays that way whatever is behind the glass -- the panel's tint is
   -- what earns it its contrast (see BattleHud).
   local innerText = BattleState.drawTextArea
-  function BattleState:drawTextArea()
-    if not self.dramaticShapeShot then return innerText(self) end
-    if isIOS() then return innerText(self) end
-    return withoutBoxFill(self, innerText)
-  end
 
+  function BattleState:drawTextArea()
+
+    if not self.dramaticShapeShot then return innerText(self) end
+
+
+
+    local style = OverworldBattle.uiStyle()
+
+    -- On iOS the GLASS backing is drawn into the finished world canvas by
+    -- snapHUDs. Keeping the translucent white panel out of this GB UI canvas
+    -- prevents the Game Boy palette/color pass from tinting it yellow.
+
+    if style == "white" then return drawWhiteTextArea(self, innerText) end
+
+    return withoutBoxFill(self, innerText)
+
+  end
   -- Move animations are authored against the pics' fixed slots, and a single
   -- animation reaches across both sides, so there is no per-side offset to
   -- give them. They ride the average, which is where the pair's centre went
@@ -1373,14 +1590,52 @@ function OverworldBattle.install()
   end
 
   innerHUDs = BattleState.drawHUDs
-  function BattleState:drawHUDs(slide)
-    -- Normally the HUDs have already been drawn this frame, snapped out to the
-    -- window's edges and composited into the world image (snapHUDs). Drawing
-    -- them here as well would show each block twice, once in each place.
-    if self.dramaticShapeShot and snapped() then return end
-    return innerHUDs(self, slide)
-  end
 
+  function BattleState:drawHUDs(slide)
+
+    -- Normally the HUDs have already been drawn this frame, snapped out to the
+
+    -- window's edges and composited into the world image (snapHUDs). Drawing
+
+    -- them here as well would show each block twice, once in each place.
+
+    if self.dramaticShapeShot and snapped() then return end
+
+
+
+    -- WHITE also applies to the unsnapped fallback (VR, or a frame whose
+
+    -- edge composite could not be built). Render the normal HUD to its layer,
+
+    -- then recolor only dark neutral pixels on the way back.
+
+    if self.dramaticShapeShot and OverworldBattle.uiStyle() == "white" then
+
+      local layer = OverworldBattle.hudTexture(self, slide)
+
+      local shader = getWhiteInkShader()
+
+      if layer and shader then
+
+        local g = love.graphics
+
+        g.setShader(shader)
+
+        g.setColor(1, 1, 1, 1)
+
+        g.draw(layer, 0, 0)
+
+        g.setShader()
+
+        return
+
+      end
+
+    end
+
+    return innerHUDs(self, slide)
+
+  end
   BattleState.dramaticShapeBattleHook = true
 end
 
@@ -1416,16 +1671,46 @@ end
 -- activeBgp: putting the field back to whatever it was (normally nil) lets the
 -- class method be found again.
 function OverworldBattle.hudTexture(battle, slide)
-  if not (innerHUDs and battle) then return nil end
-  local had = rawget(battle, "colorMode")
-  battle.colorMode = function() return false end
-  local ok, layer = pcall(BattleHud.layerTexture,
-                          BattleScene.GB_W, BattleScene.GB_H,
-                          function() innerHUDs(battle, slide) end)
-  battle.colorMode = had
-  return ok and layer or nil
-end
 
+  if not (innerHUDs and battle) then return nil end
+
+  local had = rawget(battle, "colorMode")
+
+  battle.colorMode = function() return false end
+
+  local ok, layer = pcall(BattleHud.layerTexture,
+
+                          BattleScene.GB_W, BattleScene.GB_H,
+
+                          function()
+
+                            -- iOS GLASS rides inside the same HUD texture as
+
+                            -- the glyphs, so the tested iOS flip/placement
+
+                            -- moves the backing and HUD as one piece.
+
+                            if isIOS() and OverworldBattle.uiStyle() == "glass" then
+
+                              local enemy, player = OverworldBattle.hudLive(
+
+                                battle, slide or 0)
+
+                              if enemy then softPanel(OverworldBattle.HUD_RECT.enemy) end
+
+                              if player then softPanel(OverworldBattle.HUD_RECT.player) end
+
+                            end
+
+                            innerHUDs(battle, slide)
+
+                          end)
+
+  battle.colorMode = had
+
+  return ok and layer or nil
+
+end
 -- Draw both HUD blocks into the world image at the window's edges, each on its
 -- own frosted panel. Returns true when the frame's HUDs are up there and the
 -- in-frame draw must be skipped; false leaves the battle screen's own HUD
@@ -1437,51 +1722,187 @@ end
 -- same edge as the block they share it with. The panels are the ones that
 -- follow hudLive -- frosted glass under nothing is a slab floating in the arena.
 function OverworldBattle.snapHUDs(battle, shot)
+
   if not (battle and shot and shot.canvas and (shot.scale or 0) > 0) then
+
     return false
+
   end
+
   -- With a headset live the HUDs stay IN the GB frame -- the classic
+
   -- slots, on the glass drawHudPanels lays for the unsnapped path. Both
+
   -- of VR's battle screens (the floating panel and the pokedex's) crop
+
   -- to the letterbox, and a block snapped out to the window's edge would
+
   -- be cropped away with the window around it.
+
   local okV, vr = pcall(V.require, "VR")
+
   if okV and vr and vr.active and vr.active() then return false end
+
   local slide = (battle.introSlide or 0) * 4
+
   local rects, bandX = OverworldBattle.snapRects(shot)
+
   local enemy, player = OverworldBattle.hudLive(battle, slide)
+
+  local style = OverworldBattle.uiStyle()
+
   local live = {}
-  if enemy then live.enemy = rects.enemy end
-  if player then live.player = rects.player end
-  -- and the text box's own glass, on the same pass. It stays in the middle of
-  -- the frame where the engine draws it -- only the HUDs were snapped out --
-  -- so its GB rect is mapped into the letterbox rather than to an edge.
-  for key, rect in pairs(OverworldBattle.textRects(battle)) do
-    live[key] = toWorld(rect, shot)
+
+
+
+  -- Desktop/Android GLASS keeps the original frosted world-canvas panels.
+
+  -- CLEAR and WHITE intentionally have no backing. On iOS, the Pokemon HUD
+  -- backing is drawn with primitives in hudTexture and the text/menu backing
+  -- is drawn directly into shot.canvas below. Neither uses the flipped frost
+  -- Canvas blit.
+
+  if style == "glass" and not isIOS() then
+
+    if enemy then live.enemy = rects.enemy end
+
+    if player then live.player = rects.player end
+
+    for key, rect in pairs(OverworldBattle.textRects(battle)) do
+
+      live[key] = toWorld(rect, shot)
+
+    end
+
   end
+
+
+
   local layer = OverworldBattle.hudTexture(battle, slide)
+
   if not layer then return false end
 
+
+
   local g = love.graphics
+
   local prevCanvas = g.getCanvas()
+
   local prevBlend, prevAlpha = g.getBlendMode()
+
   local ok, err = pcall(function()
+
     g.setCanvas(shot.canvas)
+
     g.setBlendMode("alpha")
+
     for _, rect in pairs(live) do BattleHud.panel(rect, shot, true) end
-    g.setColor(1, 1, 1, 1)
-    for side, band in pairs(OverworldBattle.HUD_BAND) do
-      local quad = g.newQuad(band[1], band[2], band[3], band[4],
-                             BattleScene.GB_W, BattleScene.GB_H)
-      g.draw(layer, quad, bandX[side] + band[1] * shot.scale,
-             shot.ly + band[2] * shot.scale, 0, shot.scale, shot.scale)
+
+    -- iOS GLASS text/menu backing belongs in the finished world canvas.
+    -- Drawing the neutral white primitive here bypasses the Game Boy
+    -- palette/color pass that was turning the bottom panel yellow.
+    if style == "glass" and isIOS() then
+      -- The world override and the 160x144 UI do NOT use the same transform
+      -- on iOS. Renderer:endFrame centres/scales the UI independently, then
+      -- presents worldOverride with a vertical flip. Recreate that exact UI
+      -- placement in framebuffer pixels and pre-flip Y before drawing into
+      -- shot.canvas, so the GLASS backing lands directly under the real box.
+      local renderer = game().renderer
+      local uiw, uih = renderer:uiSize()
+      local uiScale = renderer:uiScale()
+
+      if renderer.uiFill then
+        uiScale = math.min(shot.ph / uih, shot.pw / uiw)
+      end
+
+      local uox = math.floor((shot.pw - uiw * uiScale) / 2)
+      local uoy = math.floor((shot.ph - uih * uiScale) / 2)
+
+      for _, rect in pairs(OverworldBattle.textRects(battle)) do
+        local x = uox + rect[1] * uiScale
+        local screenY = uoy + rect[2] * uiScale
+        local w = rect[3] * uiScale
+        local h = rect[4] * uiScale
+
+        -- Renderer flips worldOverride vertically on iOS/LÖVE 12+, so put
+        -- the primitive at the mirrored canvas Y to make it appear at screenY.
+        local canvasY = shot.ph - screenY - h
+        softPanel({ x, canvasY, w, h })
+      end
     end
+
+    g.setColor(1, 1, 1, 1)
+
+
+
+    local ink = (style == "white") and getWhiteInkShader() or nil
+
+    if ink then g.setShader(ink) end
+
+
+
+    for side, band in pairs(OverworldBattle.HUD_BAND) do
+
+      local quad = g.newQuad(band[1], band[2], band[3], band[4],
+
+                             BattleScene.GB_W, BattleScene.GB_H)
+
+      local x = bandX[side] + band[1] * shot.scale
+
+      local targetY = shot.ly + band[2] * shot.scale
+
+
+
+      if isIOS() then
+
+        -- Keep the player's HUD exactly on the right where the tested build
+
+        -- places it. Only the enemy band needs its mirrored destination fixed.
+
+        local y = targetY
+
+        if side == "enemy" then
+
+          y = shot.ph - targetY - band[4] * shot.scale
+
+        end
+
+
+
+        -- iOS presents this Canvas-to-Canvas HUD texture vertically inverted.
+
+        g.draw(layer, quad, x, y, 0,
+
+               shot.scale, -shot.scale, 0, band[4])
+
+      else
+
+        g.draw(layer, quad, x, targetY, 0,
+
+               shot.scale, shot.scale)
+
+      end
+
+    end
+
+
+
+    if ink then g.setShader() end
+
   end)
+
+
+
   if prevCanvas then g.setCanvas(prevCanvas) else g.setCanvas() end
+
   g.setBlendMode(prevBlend or "alpha", prevAlpha)
+
   g.setColor(1, 1, 1, 1)
+
   if not ok then error(err, 0) end
+
   return true
+
 end
 
 -- Lay the frosted glass down under whichever HUD and box are about to draw,
@@ -1492,30 +1913,57 @@ end
 -- with them (snapHUDs). The VERDICT is needed either way -- the box's ink is
 -- drawn here, in the GB frame, whichever path laid the glass under it.
 function OverworldBattle.drawHudPanels(battle)
+
   local shot = battle.dramaticShapeShot
+
   if not shot then return end
-  if isIOS() then
-    local slide = (battle.introSlide or 0) * 4
-    local enemy, player = OverworldBattle.hudLive(battle, slide)
-    local rect = OverworldBattle.HUD_RECT
-    love.graphics.setColor(1, 1, 1, 0.84)
-    if enemy then love.graphics.rectangle("fill", rect.enemy[1], rect.enemy[2], rect.enemy[3], rect.enemy[4]) end
-    if player then love.graphics.rectangle("fill", rect.player[1], rect.player[2], rect.player[3], rect.player[4]) end
-    love.graphics.setColor(1, 1, 1, 1)
-      return
-  end
-  if snapped() then
-    return
-  end
+
+  if OverworldBattle.uiStyle() ~= "glass" then return end
+
+  if snapped() then return end
+
+
+
   local slide = (battle.introSlide or 0) * 4
+
   local enemy, player = OverworldBattle.hudLive(battle, slide)
+
   local rect = OverworldBattle.HUD_RECT
+
+
+
+  if isIOS() then
+
+    -- Keep the unsnapped Pokemon HUDs on the same neutral translucent-white
+    -- primitive used by the snapped texture path. The text/menu backing is
+    -- composited into shot.canvas by snapHUDs once the staged shot is ready.
+
+    if enemy then softPanel(rect.enemy) end
+
+    if player then softPanel(rect.player) end
+
+    return
+
+  end
+
+
+
+  -- Desktop/Android keep the mod's original frosted fallback.
+
   local live = {}
+
   if enemy then live.enemy = rect.enemy end
+
   if player then live.player = rect.player end
+
   for key, r in pairs(OverworldBattle.textRects(battle)) do live[key] = r end
+
   if not next(live) then return end
+
+
+
   for _, r in pairs(live) do BattleHud.panel(r, shot) end
+
 end
 
 return OverworldBattle
